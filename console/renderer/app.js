@@ -349,6 +349,18 @@
   async function loadJobs() {
     const data = await api('/api/jobs');
     state.jobs = data.jobs || [];
+    adoptRunningJobs();
+  }
+
+  // 界面刚打开（或刷新过）时如果有作业在跑，直接把它们都挂到日志坞上
+  function adoptRunningJobs() {
+    const running = (state.jobs || []).filter((j) => j.status === 'running');
+    if (!running.length) return;
+    if (!dock.jobIds.length) dockTrack(running[0].id);
+    running.forEach((j) => {
+      if (!dock.jobIds.includes(j.id)) dock.jobIds.push(j.id);
+    });
+    watchJobs();
   }
 
   async function loadRuns() {
@@ -2542,7 +2554,7 @@
       if (runningJob) {
         state.jobId = runningJob.id;
         state.flowId = runningJob.flow_id;
-        dockReset(runningJob.id);
+        dockTrack(runningJob.id);
         dockSetOpen(true);
         watchJob(runningJob.id);
         render();
@@ -2666,7 +2678,7 @@
       toast(loop.mode === 'once' ? '已开始执行' : `已开始执行 · ${loopLabel(loop)}`, 'ok');
       await loadJobs();
       render();
-      dockReset(r.job.id);
+      dockTrack(r.job.id);
       dockSetOpen(true);
       watchJob(r.job.id);
       return;
@@ -2692,6 +2704,12 @@
         const { jobs } = await api('/api/jobs');
         state.jobs = jobs || [];
         const running = state.jobs.filter((j) => j.status === 'running');
+        // 别的入口（另一个账号的卡片）刚起的作业也要挂到日志坞上
+        if (dock.jobIds.length) {
+          running.forEach((job) => {
+            if (!dock.jobIds.includes(job.id)) dock.jobIds.push(job.id);
+          });
+        }
         running.forEach((job) => { applyJobStatus(job); dockFollow(job); });
         // 刚结束的作业再收一次尾，确保 RESULT 尾行进入日志
         state.jobs.filter((j) => j.status !== 'running' && trackedJobIds.has(j.id))
@@ -2793,12 +2811,24 @@
     dockPeekUpdate();
   }
 
+  // 同时跑好几个编排时，日志坞要把它们都挂上；
+  // 已经在跟别的运行中作业就不要清空，只把新的 id 加进来。
+  function dockTrack(jobId) {
+    const tracked = dock.jobIds.filter((id) => (state.jobs || [])
+      .some((j) => j.id === id && j.status === 'running'));
+    if (tracked.length) {
+      dock.jobIds = tracked.includes(jobId) ? tracked : tracked.concat(jobId);
+      return;
+    }
+    dockReset([jobId]);
+  }
+
   function dockReset(jobIds) {
     const log = $('#dockLog');
     if (!log) return;
     dock.jobIds = Array.isArray(jobIds) ? jobIds.slice() : (jobIds ? [jobIds] : []);
     dock.runs = [];
-    dock.lastStepRuns = '';
+    dock.jobSteps = {};
     dock.lastRound = 0;
     dock.nearBottom = true;
     dock.lastNote = {};
@@ -2908,8 +2938,9 @@
     const idx = (typeof job.index === 'number' && job.index >= 0) ? job.index : null;
     const stepRuns = idx !== null ? ((job.steps[idx] && job.steps[idx].runs) || []) : [];
     const sig = stepRuns.join(',');
-    if (sig && sig !== dock.lastStepRuns) {
-      dock.lastStepRuns = sig;
+    // 每个作业各自记「当前步骤的 run」，两个作业同时跑时不能互相覆盖
+    if (sig && sig !== dock.jobSteps[job.id]) {
+      dock.jobSteps[job.id] = sig;
       stepRuns.forEach((id) => {
         if (dock.runs.some((r) => r.id === id)) return;
         dock.runs.push({ id, label: '', offset: 0, status: 'running', drained: false });
@@ -2921,7 +2952,9 @@
         dock.runs = active.concat(drained);
       }
     }
-    if (job.round && job.round !== dock.lastRound) {
+    const runningTracked = dock.jobIds.filter((id) => (state.jobs || [])
+      .some((j) => j.id === id && j.status === 'running'));
+    if (runningTracked.length < 2 && job.round && job.round !== dock.lastRound) {
       dock.lastRound = job.round;
       const label = job.infinite ? `第 ${job.round} 轮 · 一直循环`
         : `第 ${job.round}/${job.total_rounds || 1} 轮`;
@@ -2942,7 +2975,11 @@
       sub = `已结束（${{ finished: '全部成功', failed: '有失败步骤', cancelled: '已停止' }[job.status] || job.status}）· ${done}/${job.steps.length} 个任务`;
     }
     const title = $('#dockTitle'), subEl = $('#dockSub'), dot = $('#dockDot'), dockEl = $('#logDock');
-    if (title) title.textContent = job.flow_name;
+    if (title) {
+      title.textContent = runningTracked.length > 1
+        ? `${runningTracked.length} 个编排执行中`
+        : job.flow_name;
+    }
     if (subEl) subEl.textContent = sub;
     if (dot) dot.className = 'dot ' + (job.status === 'running' ? 'dot-ok'
       : job.status === 'finished' ? 'dot-ok' : 'dot-err');

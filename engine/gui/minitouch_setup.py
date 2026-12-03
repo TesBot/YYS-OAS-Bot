@@ -1,4 +1,4 @@
-"""让设备上的 minitouch 可用：随包自带的二进制 + 预置 uiautomator2 缓存。
+"""让设备上的 minitouch / atx-agent 可用：随包自带的二进制 + 预置 uiautomator2 缓存。
 
 引擎缺 minitouch 时会自己联网下载（走 GitHub / tool.appetizer.io），
 国内网络经常直接失败，任务就崩在下载上。这里做两件事：
@@ -22,6 +22,53 @@ REMOTE = "/data/local/tmp/minitouch"
 URL_TEMPLATE = ("https://github.com/openatx/stf-binaries/raw/0.3.0/"
                 "node_modules/@devicefarmer/minitouch-prebuilt/prebuilt/{abi}/bin/minitouch")
 ABIS = ("x86_64", "x86", "armeabi-v7a", "arm64-v8a")
+
+ASSET_DIR_U2 = ROOT / "assets" / "u2"
+ATX_REMOTE = "/data/local/tmp/atx-agent"
+ATX_VERSION = "0.10.0"
+# uiautomator2 的映射：arm64 设备也下发 armv7 的包
+ATX_VARIANT = {"x86_64": "linux_386", "x86": "linux_386",
+               "arm64-v8a": "linux_armv7", "armeabi-v7a": "linux_armv7"}
+
+
+def atx_url(abi: str) -> str:
+    variant = ATX_VARIANT.get(abi, "linux_386")
+    return ("https://github.com/openatx/atx-agent/releases/download/"
+            f"{ATX_VERSION}/atx-agent_{ATX_VERSION}_{variant}.tar.gz")
+
+
+def atx_tar(abi: str):
+    variant = ATX_VARIANT.get(abi, "linux_386")
+    path = ASSET_DIR_U2 / f"atx-agent_{ATX_VERSION}_{variant}.tar.gz"
+    return path if path.is_file() and path.stat().st_size > 0 else None
+
+
+def atx_binary(abi: str):
+    """tar.gz 里只有一个 atx-agent，解到 assets/u2 下缓存，避免每次解压。"""
+    tar = atx_tar(abi)
+    if tar is None:
+        return None
+    # 解到用户目录而不是安装目录：程序装在 Program Files 时那里不可写
+    cache_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "YYJio" / "cache"
+    out = cache_dir / f"atx-agent-{abi}"
+    if out.is_file() and out.stat().st_size > 0:
+        return out
+    try:
+        import tarfile
+        with tarfile.open(tar, "r:gz") as tf:
+            member = next((m for m in tf.getmembers()
+                           if m.isfile() and m.name.split("/")[-1] == "atx-agent"), None)
+            if member is None:
+                return None
+            data = tf.extractfile(member).read()
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+            if os.name != "nt":
+                out.chmod(0o755)
+        return out
+    except Exception as exc:  # noqa: BLE001
+        _log(f"解压 atx-agent 失败：{exc}")
+        return None
 
 
 def _log(msg: str) -> None:
@@ -111,6 +158,36 @@ def ensure_binary(serial: str) -> bool:
     return remote_size(serial) == want
 
 
+def atx_remote_size(serial: str) -> int:
+    code, out = _run([_adb(), "-s", serial, "shell", f"stat -c %s {ATX_REMOTE} 2>/dev/null"])
+    try:
+        return int(out.strip().splitlines()[-1])
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def ensure_atx_agent(serial: str) -> bool:
+    """把内置的 atx-agent 推到设备上：u2 启动时会做版本校验，有二进制就不再联网。"""
+    abi = device_abi(serial)
+    src = atx_binary(abi)
+    if src is None:
+        _log(f"安装包里没有 {abi} 的 atx-agent")
+        return False
+    want = src.stat().st_size
+    if atx_remote_size(serial) == want:
+        return True
+    tmp = ATX_REMOTE + ".new"
+    code, out = _run([_adb(), "-s", serial, "push", str(src), tmp], timeout=180)
+    if code != 0:
+        _log(f"推送 atx-agent 失败：{out[:200]}")
+        return False
+    _run([_adb(), "-s", serial, "shell", f"chmod 755 {tmp} && mv -f {tmp} {ATX_REMOTE}"])
+    ok = atx_remote_size(serial) == want
+    if ok:
+        _log(f"已把 atx-agent 推到设备（{abi}）")
+    return ok
+
+
 def start_if_needed(serial: str) -> bool:
     if running(serial):
         return True
@@ -124,6 +201,7 @@ def ensure(serial: str) -> dict:
     try:
         state["abi"] = device_abi(serial)
         state["binary"] = ensure_binary(serial)
+        state["atx_agent"] = ensure_atx_agent(serial)
         state["running"] = start_if_needed(serial) if state["binary"] else False
     except Exception as exc:  # noqa: BLE001
         state["error"] = str(exc)
@@ -156,12 +234,31 @@ def seed_cache() -> int:
             done += 1
         except Exception:  # noqa: BLE001
             continue
+    # atx-agent 的 tgz 也塞进 u2 缓存：u2 装 agent 时会先查缓存，命中就不联网
+    for abi in ABIS:
+        tar = atx_tar(abi)
+        if tar is None:
+            continue
+        try:
+            digest = hashlib.sha224(atx_url(abi).encode()).hexdigest()[:10]
+            name = tar.name
+            dest = (Path(os.path.expanduser("~")) / ".uiautomator2" / "cache"
+                    / f"{name}-{digest}" / name)
+            if dest.is_file() and dest.stat().st_size == tar.stat().st_size:
+                done += 1
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(tar, dest)
+            done += 1
+        except Exception:  # noqa: BLE001
+            continue
     if done:
-        _log(f"已内置 {done} 个 ABI 的二进制，uiautomator2 不会联网下载")
+        _log(f"已内置 {done} 份 u2 资源（minitouch / atx-agent），不会联网下载")
     return done
 
 
 def probe(serial: str) -> dict:
     """诊断用：看看设备上现在有没有、跑没跑。"""
     return {"serial": serial, "abi": device_abi(serial),
-            "remote_size": remote_size(serial), "running": running(serial)}
+            "remote_size": remote_size(serial), "running": running(serial),
+            "atx_size": atx_remote_size(serial)}

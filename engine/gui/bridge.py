@@ -77,7 +77,7 @@ from gui import taskpack  # noqa: E402
 
 # ── 品牌与版本 ──
 APP_NAME = "YYJio"
-APP_VERSION = "1.1.4"
+APP_VERSION = "1.1.5"
 APP_BUILD = "yyjio"
 GITHUB_REPO = "TesBot/YYS-OAS-Bot"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -744,6 +744,12 @@ def scan_profile(name: str):
     current["avatar"] = str(data.get("avatar") or "")
     profiles[name] = current
     _save_profiles(profiles)
+    # 绑定的这一刻设备一定在线，顺手把 minitouch / atx-agent 备好：
+    # 否则第一次起任务时引擎会自己联网下载，网络不好的机器会卡几十秒还失败。
+    try:
+        _ensure_minitouch(name)
+    except Exception:  # noqa: BLE001
+        pass
     return {"ok": True, "profile": current, "shot": data.get("shot") or {},
             "texts": data.get("texts") or []}
 

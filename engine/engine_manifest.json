@@ -10,7 +10,7 @@
   "upstream": {
     "repo": "https://github.com/nearaura/OnmyojiAutoScript",
     "branch": "dev",
-    "commit": "f1ba2a5c504876b200a8bf4416a94c5631a870bb",
-    "synced_at": "2026-11-13"
+    "commit": "48a5978b9e8082b9a7cfdd4687e8bd5c42c2c0bc",
+    "synced_at": "2026-12-03"
   }
 }
