@@ -41,6 +41,7 @@ _GUI_DIR = str(Path(__file__).resolve().parent)
 if _GUI_DIR not in sys.path:  # 直接跑 gui/bridge.py 时脚本目录不一定在 sys.path
     sys.path.insert(0, _GUI_DIR)
 import minitouch_setup  # noqa: E402  （随安装包带的 minitouch 兜底）
+import popup_guard  # noqa: E402  （挂机等待/自定义点击里的邀请弹窗处理）
 ROOT = Path(__file__).resolve().parent.parent
 
 CONFIG_DIR = ROOT / "config"
@@ -77,7 +78,7 @@ from gui import taskpack  # noqa: E402
 
 # ── 品牌与版本 ──
 APP_NAME = "YYJio"
-APP_VERSION = "1.1.5"
+APP_VERSION = "1.1.6"
 APP_BUILD = "yyjio"
 GITHUB_REPO = "TesBot/YYS-OAS-Bot"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -226,6 +227,75 @@ def _adb_devices() -> list[str]:
 _MUMU_ADB_PORTS = [16384 + 32 * i for i in range(16)]
 
 
+def _adb_offline() -> set[str]:
+    """`adb devices` 里处于 offline 的地址。
+
+    这类条目再 `adb connect` 也回不到 device 状态，必须先 disconnect。
+    """
+    if not ADB.exists():
+        return set()
+    try:
+        out = subprocess.run([str(ADB), "devices"], capture_output=True, text=True, timeout=8)
+        lines = [ln.strip() for ln in out.stdout.splitlines()[1:] if ln.strip()]
+        return {ln.split("\t")[0] for ln in lines if "\toffline" in ln}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _adb_restart() -> None:
+    """adb server 卡死时重启一次（MuMu 重启后常见：端口在听，设备却 offline）。"""
+    for args, timeout in ((["kill-server"], 10), (["start-server"], 20)):
+        try:
+            subprocess.run([str(ADB), *args], capture_output=True, timeout=timeout)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _mumu_manager() -> Path | None:
+    """MuMu 12 自带的 MuMuManager.exe（用来问它每个实例的 adb 端口）。"""
+    try:
+        import psutil
+    except Exception:  # noqa: BLE001
+        return None
+    for proc in psutil.process_iter(["name", "exe"]):
+        try:
+            if proc.info["name"] not in ("MuMuNxMain.exe", "MuMuNxLauncher.exe"):
+                continue
+            exe = Path(proc.info["exe"] or "")
+            candidate = exe.parent / "MuMuManager.exe"
+            if candidate.exists():
+                return candidate
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _mumu_adb_serials() -> set[str]:
+    """问 MuMuManager 要正在运行的实例的 adb 地址。
+
+    端口不一定落在默认的 16384+32n 上（自建实例、MuMu 升级后都会变），
+    只按公式扫会漏掉。
+    """
+    manager = _mumu_manager()
+    if manager is None:
+        return set()
+    try:
+        out = subprocess.run([str(manager), "adb", "-v", "all"],
+                             capture_output=True, text=True, timeout=10, encoding="utf-8",
+                             errors="replace")
+        data = json.loads(out.stdout or "{}")
+    except Exception:  # noqa: BLE001
+        return set()
+    serials = set()
+    for item in data.values() if isinstance(data, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        host, port = item.get("adb_host"), item.get("adb_port")
+        if host and port:
+            serials.add(f"{host}:{int(port)}")
+    return serials
+
+
 def _adb_reconnect_known(existing: set[str] | None = None) -> None:
     """主动重连已知的模拟器地址。
 
@@ -242,7 +312,14 @@ def _adb_reconnect_known(existing: set[str] | None = None) -> None:
     """
     from concurrent.futures import ThreadPoolExecutor
 
-    serials = set(f"127.0.0.1:{p}" for p in _MUMU_ADB_PORTS)
+    offline = _adb_offline()
+    for serial in offline:
+        try:
+            subprocess.run([str(ADB), "disconnect", serial], capture_output=True, timeout=6)
+        except Exception:  # noqa: BLE001 - 断开失败不影响后续 connect
+            pass
+
+    serials = set(f"127.0.0.1:{p}" for p in _MUMU_ADB_PORTS) | _mumu_adb_serials()
     for path in _instance_files():
         try:
             serial = (_load(path).get("script") or {}).get("device", {}).get("serial")
@@ -252,6 +329,7 @@ def _adb_reconnect_known(existing: set[str] | None = None) -> None:
             continue
     if existing:
         serials -= set(existing)
+    serials |= offline
     if not serials:
         return
 
@@ -495,6 +573,10 @@ def list_devices(probe: bool = False, skip: str = ""):
         _adb_reconnect_known(set(_adb_devices()))
     devices = _adb_devices()
     if not devices:
+        _adb_reconnect_known()
+        devices = _adb_devices()
+    if not devices and probe:
+        _adb_restart()
         _adb_reconnect_known()
         devices = _adb_devices()
     detail = _device_detail(devices, light=known)
@@ -2427,6 +2509,41 @@ def run_flow(flow_id: str, payload: dict | None = Body(None)):
                 return False, f"第 {round_no} 轮 · 步骤 {idx + 1} 执行失败"
         return True, None
 
+    _WAIT_GUARD_INTERVAL = 3.0
+    _wait_watcher: dict[str, Any] = {"proc": None, "offline": False}
+
+    def _stop_wait_watcher() -> None:
+        proc = _wait_watcher.get("proc")
+        _wait_watcher["proc"] = None
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _ensure_wait_watcher() -> None:
+        if _wait_watcher.get("proc") is not None or _wait_watcher.get("offline"):
+            return
+        try:
+            instance = accounts[0]
+            cfg = _load(_instance_path(instance))
+            serial = str(((cfg.get("script") or {}).get("device") or {}).get("serial") or "")
+            if not serial or serial not in set(_adb_devices()):
+                _wait_watcher["offline"] = True
+                return
+            cmd = [str(PYTHON), "-X", "utf8", "-B", str(ROOT / "gui" / "popup_watch.py"),
+                   "--config", instance, "--interval", str(_WAIT_GUARD_INTERVAL),
+                   "--parent", str(os.getpid())]
+            _wait_watcher["proc"] = subprocess.Popen(
+                cmd, cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            _wait_watcher["offline"] = True
+
     def _wait_step(wait: dict) -> bool:
         """按挂机等待设置睡够；暂停时停表，停止时立刻返回 False。"""
         mode = wait.get("mode")
@@ -2447,15 +2564,19 @@ def run_flow(flow_id: str, payload: dict | None = Body(None)):
         total = remaining
         while remaining > 0:
             if job["status"] == "cancelled":
+                _stop_wait_watcher()
                 return False
             if job.get("paused"):
+                _stop_wait_watcher()
                 job["note"] = "已暂停"
                 time.sleep(0.2)
                 continue
+            _ensure_wait_watcher()
             job["note"] = f"{label} · 还剩 {int(remaining / 60)} 分" if remaining >= 60 else f"{label} · 还剩 {int(remaining)} 秒"
             chunk = min(1.0, remaining)
             time.sleep(chunk)
             remaining -= chunk
+        _stop_wait_watcher()
         job["note"] = None
         return job["status"] != "cancelled"
 

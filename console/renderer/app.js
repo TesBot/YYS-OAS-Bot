@@ -3747,22 +3747,19 @@
 
   /* ---------------- 高级 ---------------- */
   function renderAdvanced(root) {
-    root.appendChild(el('div', { class: 'section-title' }, el('h2', { text: '协助悬赏封印邀请' }),
-      el('span', { class: 'sub', text: '好友发起协助邀请时的处理策略，按模拟器账号设置。' })));
+    root.appendChild(el('div', { class: 'section-title' }, el('h2', { text: '协助悬赏封印邀请' })));
     const popupPanel = el('div', { class: 'panel' });
     root.appendChild(popupPanel);
     paintPopupPolicy(popupPanel);
   }
 
   const POPUP_OPTIONS = [
-    { value: 'reject', label: '关闭弹窗' },
+    { value: 'ignore', label: '关闭弹窗' },
+    { value: 'reject', label: '拒绝' },
     { value: 'accept', label: '接受' },
   ];
 
-  /**
-   * 悬赏封印协助邀请：好友随时可能发起，弹窗会盖住当前页面，
-   * 让「准备」这类点击落到遮罩上。策略写在实例的 global_game.popup.wanted_assist。
-   */
+  /** 协助悬赏封印邀请的处理方式，写在实例的 global_game.emergency.friend_invitation。 */
   async function paintPopupPolicy(panel) {
     panel.innerHTML = '';
     const body = el('div', { class: 'panel-body' });
@@ -3776,9 +3773,9 @@
       try {
         const data = await api(`/api/instances/${inst.name}/raw`);
         const gg = (data.config && data.config.global_game) || {};
-        return { inst, value: (gg.popup && gg.popup.wanted_assist) || 'reject' };
+        return { inst, value: (gg.emergency && gg.emergency.friend_invitation) || 'accept' };
       } catch (e) {
-        return { inst, value: 'reject' };
+        return { inst, value: 'accept' };
       }
     }));
     body.innerHTML = '';
@@ -3796,7 +3793,7 @@
         chip.addEventListener('click', async () => {
           try {
             await api(`/api/instances/${inst.name}/tasks/global_game`, {
-              method: 'PUT', body: { config: { popup: { wanted_assist: opt.value } } },
+              method: 'PUT', body: { config: { emergency: { friend_invitation: opt.value } } },
             });
             toast(`已设为「${opt.label}」`, 'ok');
             paintPopupPolicy(panel);

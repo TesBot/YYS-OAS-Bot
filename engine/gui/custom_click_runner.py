@@ -268,9 +268,12 @@ class FrameOCR:
         self.ocr_calls = 0
         self.reused = 0
 
-    def observe(self) -> tuple[list[dict], bool]:
+    def capture(self):
+        """截一帧写进 device.image：战斗检测与 OCR 共用这一帧。"""
+        return self.device.screenshot()
+
+    def recognize(self, image) -> tuple[list[dict], bool]:
         """返回 (当前帧文字, 本帧是否真的跑了 OCR)。"""
-        image = self.device.screenshot()
         fp = frame_fingerprint(image)
         now = time.monotonic()
         elapsed = now - self._last_ocr
@@ -284,6 +287,9 @@ class FrameOCR:
         self._fp, self._items, self._last_ocr = fp, items, now
         self.ocr_calls += 1
         return items, True
+
+    def observe(self) -> tuple[list[dict], bool]:
+        return self.recognize(self.capture())
 
     def invalidate(self) -> None:
         self._fp = None
@@ -572,7 +578,7 @@ def scroll_span(notches) -> int:
     return max(60, min(int(notches) * 60, 600))
 
 
-def run_scroll_search(device, opt: dict, tag: str) -> tuple[bool, str]:
+def run_scroll_search(device, opt: dict, tag: str, battle_hook=None) -> tuple[bool, str]:
     """一边滚动一边找图；命中即点目标中心。返回 (是否成功, 说明)。"""
     from module.base.utils import random_rectangle_point
 
@@ -587,7 +593,10 @@ def run_scroll_search(device, opt: dict, tag: str) -> tuple[bool, str]:
         f"{'向上' if opt['direction'] == 'up' else '向下'}"
         f" ×{opt['wheel']} 格 / {opt['interval']:g}s（拖动时滑 {span}px），超时 {opt['timeout']:g}s")
     while True:
-        score, cx, cy = match_template(device.screenshot(), template)
+        image = device.screenshot()
+        if battle_hook is not None and battle_hook():
+            return False, "battle"  # 进了战斗，先交给引擎，回头再找图
+        score, cx, cy = match_template(image, template)
         best = max(best, score)
         if score >= opt["threshold"]:
             x, y = random_rectangle_point((cx - 8, cy - 8, cx + 8, cy + 8))
@@ -620,6 +629,17 @@ def run_plan(config_name: str, plan: dict) -> bool:
     from module.base.utils import random_rectangle_point
 
     device = build_device(config_name)
+    from gui import popup_guard
+
+    _guard = popup_guard.InviteGuard(device, config_name)
+    _raw_shot = device.screenshot
+
+    def _guarded_shot(*args, **kwargs):
+        image = _raw_shot(*args, **kwargs)
+        _guard.check(image)
+        return image
+
+    device.screenshot = _guarded_shot
     steps = plan.get("steps") or []
     timeout = max(1.0, min(float(plan.get("timeout") or 30), 3600))
     poll = as_range(plan.get("poll"), (0.3, 0.8))
@@ -640,13 +660,43 @@ def run_plan(config_name: str, plan: dict) -> bool:
             log(f"战斗组件不可用，本次跳过接管：{type(exc).__name__}: {exc}")
             battle_on = False
     cooldown_until = 0.0
+    in_battle = False
+    _orig_sleep = device.sleep
+
+    def _battle_aware_sleep(seconds=0.0, *args, **kwargs):
+        """等待时每 0.5 秒看一眼画面：一旦进战斗立刻醒，让外层马上接管。
+        轮间隔、点击后延时、轮询间隔都走这里，避免长等待把接管拖到十几秒后。"""
+        if in_battle or not battle_on:
+            return _orig_sleep(seconds, *args, **kwargs)
+        if isinstance(seconds, (tuple, list)) and len(seconds) == 2:
+            total = random.uniform(float(seconds[0]), float(seconds[1]))
+        else:
+            total = float(seconds or 0)
+        deadline = time.monotonic() + max(0.0, total)
+        while True:
+            remain = deadline - time.monotonic()
+            if remain > 0:
+                _orig_sleep(min(0.5, remain))
+            if time.monotonic() >= deadline:
+                return
+            if time.monotonic() < cooldown_until:
+                continue
+            try:
+                device.screenshot()
+            except Exception:  # noqa: BLE001
+                return
+            if battle_state(gb):
+                return
+
+    device.sleep = _battle_aware_sleep
 
     def handoff_battle(tag):
         """返回 (alive, handled)。handled 表示刚打完一场，本轮需重新判定画面。"""
-        nonlocal cooldown_until
+        nonlocal cooldown_until, in_battle
         if not battle_on or time.monotonic() < cooldown_until or not battle_state(gb):
             return True, False
         log(f"  ⚔ {tag} 检测到战斗，交给引擎接管")
+        in_battle = True
         try:
             win = run_battle(gb, cfg, device)
         except BattleTimeout:
@@ -655,6 +705,8 @@ def run_plan(config_name: str, plan: dict) -> bool:
         except Exception as exc:
             log(f"  ✗ {tag} 战斗接管异常：{type(exc).__name__}: {exc}")
             return False, True
+        finally:
+            in_battle = False
         log(f"  ⚔ {tag} 战斗结束：{'胜利' if win else '失败'}")
         cooldown_until = time.monotonic() + 3  # 避免奖励残留帧被再次判成战斗
         return bool(win), True
@@ -714,7 +766,16 @@ def run_plan(config_name: str, plan: dict) -> bool:
                 if handled:
                     continue
                 device.sleep(before)
-                ok, why = run_scroll_search(device, scroll_opt, tag)
+                ok, why = run_scroll_search(
+                    device, scroll_opt, tag,
+                    battle_hook=(lambda: battle_on and battle_state(gb)))
+                if not ok and why == "battle":
+                    alive2, handled2 = handoff_battle(tag)
+                    if not alive2:
+                        print("=== RESULT: False ===", flush=True)
+                        return False
+                    if handled2:
+                        continue
                 if not ok:
                     log(f"  ✗ {tag} {why}")
                     smiss = scroll_opt.get("miss") or {"mode": "none"}
@@ -741,11 +802,8 @@ def run_plan(config_name: str, plan: dict) -> bool:
                 started = time.monotonic()
                 last_seen: list[str] = []
                 while True:
-                    items, ocr_done = cache.observe()
-                    frame_stats[0] += int(ocr_done)
-                    frame_stats[1] += int(not ocr_done)
-                    if items:  # 空帧不冲掉上一次有效结果，超时日志里仍能看到关键词
-                        last_seen = [f'{x["text"]}({x["score"]})' for x in items]
+                    # 先截一帧判战斗，再看文字：战斗帧不必白跑一次 OCR，进战斗也能早一点接管
+                    image = cache.capture()
                     alive, handled = handoff_battle(tag)
                     if not alive:
                         print("=== RESULT: False ===", flush=True)
@@ -754,6 +812,11 @@ def run_plan(config_name: str, plan: dict) -> bool:
                         started = time.monotonic()  # 战斗耗时不计入本轮等待超时
                         cache.invalidate()
                         continue
+                    items, ocr_done = cache.recognize(image)
+                    frame_stats[0] += int(ocr_done)
+                    frame_stats[1] += int(not ocr_done)
+                    if items:  # 空帧不冲掉上一次有效结果，超时日志里仍能看到关键词
+                        last_seen = [f'{x["text"]}({x["score"]})' for x in items]
                     ok, why = check(items, texts, forbid, match)
                     if ok:
                         log(f"  ✓ {tag} 画面满足：{why}")
