@@ -259,7 +259,28 @@ details p a:hover, .faq a:hover { border-bottom-color: var(--accent); }
 .dl-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }
 .dl-hint { margin: 12px 0 0; font-size: 12.5px; color: var(--muted); }
 .dl-mirror { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 2px; padding-top: 12px; border-top: 1px dashed var(--line); }
-.dl-code { font-size: 12.5px; color: var(--muted); }
+.dl-code {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+  background: #fff;
+  border: 1px solid #e3cfb2;
+  border-radius: 10px;
+  padding: 6px 14px;
+  box-shadow: var(--shadow-sm);
+}
+.dl-code code {
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 2px 8px;
+  border-radius: 6px;
+}
 @media (max-width: 900px) { .dl-actions { align-items: stretch; } }
 
 footer { padding: 34px 0 46px; color: var(--muted); font-size: 13px; }
